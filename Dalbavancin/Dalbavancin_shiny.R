@@ -18,7 +18,7 @@ library(waiter)
 library(shinyalert)
 
 options(scipen = 999)
-rxode2::setRxThreads(2L)
+#rxode2::setRxThreads(2L)
 
 source("models.R")
 
@@ -68,6 +68,23 @@ calculate_metrics <- function(data, model_name) {
   tibble(model_name = model_name, rBias = rBias, rRMSE = rRMSE, weight = weight)
 }
 
+# Bayesian model-averaging weights from a vector of log-scale fit scores
+# (e.g. -OFV/2, -OFV/2 - k, or -SSE/2). Shifting by the max before
+# exponentiating is algebraically identical to the un-shifted formula (the
+# common factor cancels in the normalisation) but avoids underflow to 0 for
+# large OFV/SSE values, which would otherwise make every weight NaN.
+ma_weights <- function(log_w) {
+  z <- log_w - max(log_w, na.rm = TRUE)
+  w <- exp(z)
+  w / sum(w, na.rm = TRUE)
+}
+
+averaging_metric_choices <- c(
+  "Log-Likelihood" = "LL",
+  "AIC"            = "AIC",
+  "SSE"            = "SSE"
+)
+
 
 # UI helper components --------------------------------------------------------
 
@@ -100,7 +117,22 @@ dalbaModelSpecTab <- function(model_names) {
           )
         ),
         column(8,
-          tags$p("Select one or more models to include in the automated model selection or model averaging algorithm.")
+          tags$p("Select one or more models to include in the automated model selection or model averaging algorithm."),
+          tags$label("Model-averaging weights based on"),
+          radioGroupButtons(
+            inputId  = "averaging_metric",
+            label    = NULL,
+            choices  = averaging_metric_choices,
+            selected = "LL",
+            justified = TRUE,
+            checkIcon = list(yes = icon("ok", lib = "glyphicon"))
+          ),
+          tags$p(
+            "Log-Likelihood weighs each model by its MAP objective function value (OFV). ",
+            "AIC additionally penalises models with more random effects (a larger omega). ",
+            "SSE weighs each model by how closely it reproduces the observed TDM concentrations, ",
+            "regardless of the OFV."
+          )
         )
       )
     )
@@ -155,16 +187,37 @@ run_map_estimation <- function(patient_data_for_map2, model_list, free_drug) {
   # Q2/Q3 (3-cpt).
   param_candidates <- c("CL", "V1", "V2", "V3", "Q", "Q2", "Q3")
 
+  # Observed TDM points, as seen by poso_estim_map itself: used below to score
+  # each model's SSE on the data it was actually fit to.
+  obs_i <- patient_data_for_map2 %>%
+    dplyr::filter(EVID == 0, !is.na(DV)) %>%
+    dplyr::transmute(time = TIME, Cc_observed = DV) %>%
+    dplyr::distinct()
+
+  sse_out <- list()
+  eta_out <- list()
+
   for (i in seq_along(model_list)) {
     tryCatch({
       m_i      <- poso_estim_map(patient_data_for_map2, model_list[[i]], return_model = TRUE, return_ofv = TRUE)
       model_dt <- data.table::data.table(m_i$model)
+      Cc_tot_i <- if ("Cc_tot" %in% names(model_dt)) model_dt$Cc_tot else model_dt$Cc
       m_out[[i]] <- cbind(
         model_dt[, .(time, Cc, AUC)],
-        Cc_tot     = if ("Cc_tot" %in% names(model_dt)) model_dt$Cc_tot else model_dt$Cc,
+        Cc_tot     = Cc_tot_i,
         ofv        = m_i$ofv,
         model_name = model_list_names[[i]],
         model_number = i
+      )
+
+      eta_out[[model_list_names[[i]]]] <- m_i$eta
+
+      sse_out[[i]] <- data.table::data.table(
+        model_name = model_list_names[[i]],
+        sse = data.table::data.table(time = model_dt$time, Cc_tot = Cc_tot_i) %>%
+          dplyr::inner_join(obs_i, by = "time") %>%
+          dplyr::summarise(sse = sum((Cc_tot - Cc_observed)^2)) %>%
+          dplyr::pull(sse)
       )
 
       # Individual parameters over the whole profile. The MAP eta is constant,
@@ -197,27 +250,34 @@ run_map_estimation <- function(patient_data_for_map2, model_list, free_drug) {
 
   m_dt_out <- data.table::as.data.table(do.call(rbind, m_out))
 
-  # Bayesian model-averaging weights, derived once per model from its MAP OFV:
-  #   LL_i = -OFV_i / 2      w_i = exp(LL_i) / sum_j exp(LL_j)
-  # The weights are computed on the difference from the best OFV. This is
-  # algebraically identical (the common factor cancels in the normalisation)
-  # but avoids exp(-OFV/2) underflowing to 0 -- which happens above OFV ~1400
-  # and would make every weight NaN. Aggregating per model_name also keeps two
-  # models with an identical OFV from being collapsed into one.
+  # Bayesian model-averaging weights, derived once per model and metric
+  # (aggregating per model_name also keeps two models with an identical score
+  # from being collapsed into one):
+  #   LL  : log_w = -OFV/2
+  #   AIC : log_w = -OFV/2 - k         (k = number of random effects, i.e.
+  #                                      nrow(omega); penalises complexity)
+  #   SSE : log_w = -SSE/2             (SSE on the TDM points the fit saw)
+  # ma_weights() shifts by the max log_w before exponentiating, which is
+  # algebraically identical to the un-shifted ratio but avoids underflow for
+  # large OFV/SSE values.
   w_tbl <- unique(m_dt_out[, .(model_name, ofv)])
-  w_tbl[, LL     := exp(-0.5 * (ofv - min(ofv)))]
-  w_tbl[, weight := LL / sum(LL)]
-  m_dt_out[w_tbl, on = "model_name", `:=`(LL = i.LL, weight = i.weight)]
+  w_tbl[, k := sapply(model_name, function(mn) nrow(model_list[[mn]]$omega))]
+  w_tbl <- merge(w_tbl, data.table::rbindlist(sse_out), by = "model_name")
+  w_tbl[, ll_exp  := -0.5 * ofv]
+  w_tbl[, aic_exp := -0.5 * ofv - k]
+  w_tbl[, sse_exp := -0.5 * sse]
+  w_tbl[, w_LL  := ma_weights(ll_exp)]
+  w_tbl[, w_AIC := ma_weights(aic_exp)]
+  w_tbl[, w_SSE := ma_weights(sse_exp)]
+  m_dt_out[w_tbl, on = "model_name", `:=`(w_LL = i.w_LL, w_AIC = i.w_AIC, w_SSE = i.w_SSE)]
 
   free_auc_models <- names(model_list)[sapply(model_list, function(m) isTRUE(m$auc_is_free))]
   m_dt_out[, AUC_free := data.table::fifelse(model_name %in% free_auc_models, AUC, AUC * free_drug)]
 
-  m_dt_out[, MoA_IPRED := sum(Cc       * weight), by = time]
-  m_dt_out[, MoA_AUC   := sum(AUC_free * weight), by = time]
-
   list(
     m_dt_out = m_dt_out,
-    params   = data.table::as.data.table(do.call(rbind, p_out))
+    params   = data.table::as.data.table(do.call(rbind, p_out)),
+    etas     = eta_out
   )
 }
 
@@ -340,10 +400,51 @@ below_band_shapes <- function(bands) {
 }
 
 
-build_weight_plot <- function(metrics_long) {
+# EBE (MAP eta) of the best model against its prior N(0, omega), one panel
+# per eta -- same approach as the Fludarabine app's build_eta_plot().
+build_eta_plot <- function(eta, model) {
+  eta <- eta[!grepl("^KAPPA_", names(eta))]
+  om  <- model$omega[names(eta), names(eta), drop = FALSE]
+
+  tbl <- tibble(eta_name = names(eta), eta = as.numeric(eta), omega_sd = sqrt(diag(om))) %>%
+    mutate(
+      eta_z   = eta / omega_sd,
+      outside = abs(eta_z) > 1.96,
+      lim     = pmax(4 * omega_sd, 1.15 * abs(eta)),   # keep an extreme EBE on screen
+      peak    = dnorm(0, 0, omega_sd),
+      lab     = sprintf("EBE %+.2f (%.1f SD)", eta, eta_z)
+    )
+
+  curves <- tbl %>%
+    mutate(x = purrr::map(lim, ~ seq(-.x, .x, length.out = 400))) %>%
+    tidyr::unnest(x) %>%
+    mutate(density = dnorm(x, 0, omega_sd))
+
+  ggplot(curves, aes(x, density)) +
+    geom_area(fill = "#4575b4", alpha = 0.13) +
+    geom_line(colour = "#4575b4", linewidth = 0.8) +
+    geom_segment(data = tbl, aes(x = eta, xend = eta, y = 0, yend = peak, colour = outside),
+                 linewidth = 1, inherit.aes = FALSE) +
+    geom_vline(xintercept = 0, linetype = "dashed", colour = "grey35") +
+    geom_label(data = tbl, aes(x = lim, y = peak, label = lab), hjust = 1, vjust = 1, size = 3.3,
+               fill = "white", alpha = 0.75, linewidth = 0, inherit.aes = FALSE) +
+    scale_colour_manual(
+      values = c(`FALSE` = "#1b7837", `TRUE` = "#b2182b"),
+      labels = c(`FALSE` = "within the prior's central 95%", `TRUE` = "outside it"),
+      name = NULL, drop = FALSE) +
+    facet_wrap(~ eta_name, scales = "free") +
+    labs(title = NULL,
+         subtitle = "Curve = N(0, omega) declared by the model; vertical line = this patient's EBE",
+         x = NULL, y = NULL) +
+    theme_minimal(base_size = 13) +
+    theme(legend.position = "top")
+}
+
+
+build_weight_plot <- function(metrics_long, metric_label = "Weight") {
   plot_ly(
     data      = metrics_long %>% dplyr::filter(metric == "weight"),
-    x         = ~"Weight",
+    x         = ~metric_label,
     y         = ~value,
     color     = ~model_name,
     colors    = "Set2",
@@ -539,7 +640,7 @@ ui <- dashboardPage(
             box(width = 12, solidHeader = TRUE, status = "primary",
               airDatepickerInput("dose_time", "Day of Administration", value = Sys.time(),
                 timepicker = TRUE, timepickerOpts = timepickerOptions(hoursStep = 1, minutesStep = 5), width = "100%"),
-              pickerInput("dose", "Dose (mg)", choices = c(500, 1000, 1500), selected = 1500),
+              pickerInput("dose", "Dose (mg)", choices = c(500, 1000, 1125, 1500), selected = 1500),
               numericInput("dur", "Infusion rate (hours)", value = 0.5),
               fluidRow(dalbaAddRemoveButtons("addDose", "removeDose", 6))
             )
@@ -568,7 +669,7 @@ ui <- dashboardPage(
                   tags$div(
                     tags$h4("Explanation of Targets"),
                     tags$p("The 'Targeted last 24h fAUC0-24h/MIC' represents the free drug exposure over the last 24 hours relative to the MIC."),
-                    tags$p("According to EUCAST, S. aureus, E. faecalis and E. faecium have MICs/ECOFF of 0.125 mg/L for dalbavancin.")
+                    tags$p("According to EUCAST, S. aureus, E. faecalis and E. faecium have MICs of 0.250 mg/L for dalbavancin.")
                   )
                 )
               )
@@ -612,7 +713,9 @@ ui <- dashboardPage(
           br(),
           uiOutput("box_auc24"),
           br(),
-          uiOutput("box_parameters")
+          uiOutput("box_parameters"),
+          br(),
+          uiOutput("box_eta")
         )
       )
     ),
@@ -675,7 +778,8 @@ server <- function(input, output, session) {
       target_auc             = input$target_auc,
       target_cum_auc         = input$target_cum_auc,
       target_mic             = input$target_mic,
-      target_protein_binding = input$target_protein_binding
+      target_protein_binding = input$target_protein_binding,
+      averaging_metric       = input$averaging_metric
     )
     temp_file <- tempfile(fileext = ".rds")
     saveRDS(state, temp_file)
@@ -700,6 +804,9 @@ server <- function(input, output, session) {
       updateNumericInput(session, "target_cum_auc",         value = state$target_cum_auc)
       updateNumericInput(session, "target_mic",             value = state$target_mic)
       updateNumericInput(session, "target_protein_binding", value = state$target_protein_binding)
+      if (!is.null(state$averaging_metric)) {
+        updateRadioGroupButtons(session, "averaging_metric", selected = state$averaging_metric)
+      }
       showNotification("State loaded successfully", type = "message")
     } else {
       showNotification("Error: Could not find the .rds file in the zip archive", type = "error")
@@ -729,7 +836,7 @@ server <- function(input, output, session) {
 
   observeEvent(input$reset_target, {
     updateNumericInput(session, "target_auc",             value = 111)
-    updateNumericInput(session, "target_mic",             value = 0.125)
+    updateNumericInput(session, "target_mic",             value = 0.250)
     updateNumericInput(session, "target_protein_binding", value = 93)
   })
 
@@ -996,6 +1103,7 @@ server <- function(input, output, session) {
     free_drug              <- 1 - (input$target_protein_binding / 100)
     target_mic             <- input$target_mic
     target_auc             <- input$target_auc
+    averaging_metric       <- if (is.null(input$averaging_metric)) "LL" else input$averaging_metric
 
     # Input validation --------------------------------------------------------
     if (nrow(doses) == 0)                { shinyalert("Error", "No doses data are provided",         type = "error"); return(NULL) }
@@ -1009,6 +1117,11 @@ server <- function(input, output, session) {
     map_result <- run_map_estimation(patient_data_for_map2, model_list, free_drug)
     m_dt_out   <- map_result$m_dt_out
     map_params <- map_result$params
+
+    # Model-averaging weight, as selected by the user (LL / AIC / SSE) -------
+    m_dt_out[, weight := switch(averaging_metric, LL = w_LL, AIC = w_AIC, SSE = w_SSE)]
+    m_dt_out[, MoA_IPRED := sum(Cc       * weight), by = time]
+    m_dt_out[, MoA_AUC   := sum(AUC_free * weight), by = time]
 
     prova <- m_dt_out %>%
       select(time, Cc = MoA_IPRED, AUC = MoA_AUC) %>%
@@ -1085,7 +1198,11 @@ server <- function(input, output, session) {
     ))
 
     # Build plots -------------------------------------------------------------
-    p_weights    <- build_weight_plot(metrics_long)
+    metric_label <- paste0(
+      names(averaging_metric_choices)[match(averaging_metric, averaging_metric_choices)],
+      " weight"
+    )
+    p_weights    <- build_weight_plot(metrics_long, metric_label = metric_label)
     combined_plot <- build_moa_plot(data_prova, data_plot_dv, p_weights, below_shapes = shapes_moa)
     plot_dalba   <- build_single_model_plot(data_plot, data_plot_map, data_plot_dv, best_model, below_shapes = shapes_best)
 
@@ -1098,6 +1215,9 @@ server <- function(input, output, session) {
 
     # Individual MAP PK parameters of the best model --------------------------
     params_best_tb <- format_map_params(map_params, best_model, d_info$first_dose_time)
+
+    # EBE of the best model against its prior ----------------------------------
+    eta_best <- map_result$etas[[best_model]]
 
     # Render outputs ----------------------------------------------------------
     output$concentrationPlot  <- renderPlotly(combined_plot)
@@ -1180,6 +1300,17 @@ server <- function(input, output, session) {
         list(dom = "t")
       }
       datatable(params_best_tb, options = opts, rownames = FALSE)
+    })
+
+    output$etaPlot <- renderPlot(build_eta_plot(eta_best, model_list[[best_model]]))
+    output$box_eta <- renderUI({
+      box(
+        title = tagList(icon("chart-area"), " EBE vs prior distribution"),
+        status = "primary", solidHeader = TRUE, collapsible = FALSE, width = 12,
+        p(sprintf("Individual MAP etas (EBE) of the best model (%s) against the prior distribution it was drawn from.", best_model),
+          style = "color: #666; font-size: 13px;"),
+        plotOutput("etaPlot", height = "320px")
+      )
     })
 
     # Report download ---------------------------------------------------------
