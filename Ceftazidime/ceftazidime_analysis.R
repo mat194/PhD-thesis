@@ -475,13 +475,16 @@ for (model_name in names(models_ceftazidime)) {
     )
   }
 
-  namobs <- bind_rows(obs_rows) |> arrange(ID, TIME)
-  namsim <- bind_rows(sim_rows)
-
-  if (nrow(namobs) == 0) {
+  # every patient failed (e.g. a covariate the data lacks): bind_rows() of an
+  # empty list has no ID column, so skip before arrange() can error on it
+  if (length(obs_rows) == 0) {
     message("  no usable patients for ", model_name, ", skipping NPDE/VPC")
     next
   }
+
+  namobs <- bind_rows(obs_rows) |> arrange(ID, TIME)
+  namsim <- bind_rows(sim_rows)
+
 
   # namsim must stack npde_vpc_n_sim blocks, each in namobs's exact (ID, TIME)
   # row order (see ?autonpde: "the program will assume subject ID are in
@@ -597,8 +600,32 @@ obs_df <- map_data |>
 
 models_to_use <- names(models_ceftazidime)
 
+# posologyr gets no EVID == 2 rows: the held-out samples stay in obs_df and are
+# scored against the MAP profile. posologyr (1.2.8.999) does NOT ignore them:
+# the solver also predicts at EVID == 2 times, the fitted observation is
+# recycled against those predictions, and the fit is pulled toward the
+# held-out times. That profile only runs to the last TIME + 1, so when the last
+# held-out sample lies beyond the remaining rows it is kept as a zero-amount
+# dose (same trick as "Fix last dose") to stretch the grid.
+map_fit_data <- map_data |>
+  group_by(ID) |>
+  mutate(.pad = EVID == 2 &
+           TIME == suppressWarnings(max(TIME[EVID == 2])) &
+           TIME >  suppressWarnings(max(TIME[EVID != 2]))) |>
+  ungroup() |>
+  filter_out(EVID == 2 & !.pad) |>
+  mutate(
+    AMT  = replace(AMT,  .pad, 0),
+    DUR  = replace(DUR,  .pad, 0),
+    DV   = replace(DV,   .pad, NA),
+    EVID = replace(EVID, .pad, 1)
+  ) |>
+  select(-.pad)
+
+stopifnot(!any(map_fit_data$EVID == 2, na.rm = TRUE))
+
 for (i in sort(unique(map_data$ID))) {
-  patient_data_for_map <- map_data |> 
+  patient_data_for_map <- map_fit_data |> 
     filter(ID == i) |> 
     arrange(TIME)
 
