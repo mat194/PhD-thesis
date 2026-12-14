@@ -32,12 +32,14 @@ meropenem_models <- list(
       THETA_V      = 35.1    
     ),
     covariates = c("CLCR_TBW", "TBW", "CRRT"),
+    # Table 2: IIV CL 47.1%, IIV V 58.9% (CV); Corr(CL,V) = 58.7%
+    # lotri lower triangle: var_CL, cov(CL,V), var_V ; cov = rho * sd_CL * sd_V
     omega = lotri::lotri({
       ETA_CL + ETA_V ~
         c(
-          log((47.1 / 100)^2 + 1),   
-          log((47.1 / 100)^2 + 1),                      
-          log((58.9 / 100)^2 + 1)   
+          log((47.1 / 100)^2 + 1),
+          0.587 * sqrt(log((47.1 / 100)^2 + 1) * log((58.9 / 100)^2 + 1)),
+          log((58.9 / 100)^2 + 1)
         )
     }),
     sigma = c(additive_a = 0.209, proportional_b = 0.316)
@@ -352,8 +354,9 @@ meropenem_models <- list(
     omega = lotri::lotri({
       ETA_CL + ETA_V1 + ETA_V2 ~
         c(
+          # Table 2: "Correlation between CL & Vc" = 0.185 -> cov = rho * sd_CL * sd_V1
           log((57.8 / 100)^2 + 1),
-          0.185 ,log((57   / 100)^2 + 1),
+          0.185 * sqrt(log((57.8 / 100)^2 + 1) * log((57 / 100)^2 + 1)), log((57 / 100)^2 + 1),
           0, 0,log((74.4 / 100)^2 + 1)
         )
     }),

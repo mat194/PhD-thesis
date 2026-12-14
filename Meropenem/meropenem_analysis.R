@@ -260,9 +260,10 @@ df_tdm <- df |>
 
 # Hide the TDM samples beyond the first `n_keep` of each patient.
 #
-# EVID 0 -> 2 keeps the row (and therefore the solver's time grid) but removes
-# the point from the MAP likelihood. DV is deliberately left intact, so the true
-# value is still there to score the prediction against.
+# EVID 0 -> 2 keeps the row with its true DV, so the hidden value is still there
+# to score the prediction against. It does NOT by itself remove the point from
+# the posologyr fit (see map_fit_data before the MAP loop, which drops these
+# rows from the data passed to posologyr).
 # Do NOT mask by setting DV = NA (posologyr errors) or by deleting rows
 # (the grid shortens and the hidden time can no longer be read back).
 mask_tdm_after <- function(data, n_keep) {
@@ -486,8 +487,32 @@ obs_df <- map_data %>%
 
 meropenem_models_to_consider <- setdiff(names(meropenem_models), c("Roberts_2009", "Ehmann_2019","Eisert_2021","Onichimowski_2020"))
 
+# posologyr gets no EVID == 2 rows: the held-out samples stay in obs_df and are
+# scored against the MAP profile. posologyr (1.2.8.999) does NOT ignore them:
+# the solver also predicts at EVID == 2 times, the fitted observation is
+# recycled against those predictions, and the fit is pulled toward the
+# held-out times. That profile only runs to the last TIME + 1, so when the last
+# held-out sample lies beyond the remaining rows it is kept as a zero-amount
+# dose (same trick as "Fix last dose") to stretch the grid.
+map_fit_data <- map_data |>
+  group_by(ID) |>
+  mutate(.pad = EVID == 2 &
+           TIME == suppressWarnings(max(TIME[EVID == 2])) &
+           TIME >  suppressWarnings(max(TIME[EVID != 2]))) |>
+  ungroup() |>
+  filter_out(EVID == 2 & !.pad) |>
+  mutate(
+    AMT  = replace(AMT,  .pad, 0),
+    DUR  = replace(DUR,  .pad, 0),
+    DV   = replace(DV,   .pad, NA),
+    EVID = replace(EVID, .pad, 1)
+  ) |>
+  select(-.pad)
+
+stopifnot(!any(map_fit_data$EVID == 2, na.rm = TRUE))
+
 for (i in sort(unique(map_data$ID))) {
-  patient_data_for_map <- map_data %>%
+  patient_data_for_map <- map_fit_data %>%
     filter(ID == i) %>%
     arrange(TIME)
 

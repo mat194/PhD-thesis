@@ -1244,7 +1244,9 @@ server <- function(input, output, session) {
                            xanchor = "center", yanchor = "bottom"))
 
     # ── %T>MIC calculation ────────────────────────────────────────────────────
-    threshold <- free_frac * mic_mult * target_mic
+    # Cc is TOTAL concentration; the target is on FREE drug (fu * Cc > k * MIC),
+    # so the equivalent total-concentration threshold is k * MIC / fu.
+    threshold <- mic_mult * target_mic / free_frac
 
     tmic_data <- purrr::map_dfr(seq_along(dose_times_r), function(i) {
       t_start <- dose_times_r[i]
@@ -1270,8 +1272,8 @@ server <- function(input, output, session) {
                 line = list(color = "black", dash = "dash")) %>%
       layout(
         title = list(text = paste0("fT>", mic_mult, "×MIC (",
-                                   round(free_frac * mic_mult * target_mic, 2),
-                                   " mg/L) per dosing interval")),
+                                   round(threshold, 2),
+                                   " mg/L total) per dosing interval")),
         yaxis = list(title = "%fT>xMIC", range = c(0, 105)),
         xaxis = list(title = "", tickformat = "%b %d"),
         showlegend = FALSE
@@ -1295,7 +1297,8 @@ server <- function(input, output, session) {
     #   strategies loop   repeat the search over infusion duration x interval
     #
     # The target itself is `target_pct` % of the interval spent above
-    # `threshold` = free_frac * mic_mult * target_mic, all set on the Targets tab.
+    # `threshold` = mic_mult * target_mic / free_frac (total-concentration
+    # equivalent of the free-drug target), all set on the Targets tab.
     msg("Computing dose recommendations...")
 
     # Most-recent covariate values for forward simulation.
@@ -1504,7 +1507,8 @@ server <- function(input, output, session) {
             div(style = paste0("text-align:center; padding:20px; color:", colour, ";"),
               h3(paste0(round(last_tmic$pct_tmic, 1), "%")),
               p(paste0("Target: ", target_pct, "% | Threshold: ",
-                       round(threshold, 2), " mg/L (free)"))
+                       round(threshold, 2), " mg/L total (",
+                       round(mic_mult * target_mic, 2), " mg/L free)"))
             )
           )
         )
@@ -1530,7 +1534,7 @@ server <- function(input, output, session) {
         status = "primary", solidHeader = TRUE, width = 12,
         p(paste0("Minimum dose per administration achieving ", target_pct,
                  "% fT>", mic_mult, "×MIC (",
-                 round(threshold, 2), " mg/L free) at steady state. ",
+                 round(threshold, 2), " mg/L total) at steady state. ",
                  "Daily dose limit: 6 g/day. ")),
         DTOutput("dose_rec_table")
       )
