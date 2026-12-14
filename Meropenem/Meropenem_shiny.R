@@ -549,17 +549,17 @@ server <- function(input, output, session) {
       model_by_type[["General ICU"]]
   })
 
+  # Rendered once, in a fixed order (the order of meropenem_models). The patient
+  # type only changes which buttons are ticked, via the observer below; isolate()
+  # keeps this renderUI from re-running (and reordering) on a type change.
   output$model_checkboxes <- renderUI({
-    nms <- selected_model_names()
-    # Group-relevant models first, then the rest; each labelled with its
-    # source population so CRRT-only vs mixed vs no-RRT cohorts are explicit.
-    ordered <- c(nms, setdiff(names(meropenem_models), nms))
-    lbls <-  ordered
+    nms     <- isolate(selected_model_names())
+    ordered <- names(meropenem_models)
     checkboxGroupButtons(
       inputId   = "model_selection",
       label     = NULL,
       selected  = nms,
-      choices   = setNames(ordered, lbls),
+      choices   = ordered,
       size      = "sm",
       direction = "vertical",
       justified = TRUE,
@@ -948,13 +948,23 @@ server <- function(input, output, session) {
 
   # ── Core calculation ─────────────────────────────────────────────────────────
   observeEvent(input$calculate_button, {
-    shinybusy::show_modal_spinner(text = "Running MAP estimation…")
+    shinybusy::show_modal_spinner(text = "Preparing patient data…")
+    # on.exit: the spinner is removed even if core_function() stops with an error
+    on.exit(shinybusy::remove_modal_spinner(), add = TRUE)
     core_function()
-    shinybusy::remove_modal_spinner()
   })
 
   # Timestamped console logger — visible in RStudio console in real-time
   msg <- function(...) message(format(Sys.time(), "[%H:%M:%S]"), " ", ...)
+
+  # Progress shown to the user: logs to the console AND replaces the text under
+  # the modal spinner. Custom messages are sent at once, so the text changes
+  # while core_function() is still running.
+  status <- function(...) {
+    txt <- paste0(...)
+    msg(txt)
+    shinybusy::update_modal_spinner(text = txt)
+  }
 
   core_function <- function() {
     set.seed(123)
@@ -1031,7 +1041,7 @@ server <- function(input, output, session) {
     inits_list <- list()   # compartment amounts at last_dose_r — starting point for recommendation
     for (i in seq_along(model_list)) {
       nm <- model_list_names[[i]]
-      msg("MAP [", i, "/", length(model_list), "] START: ", nm)
+      status("Fitting model ", i, " of ", length(model_list), ": ", nm, "…")
       withCallingHandlers(
         tryCatch({
           mi <- poso_estim_map(pmap_fit, model_list[[i]],
@@ -1081,7 +1091,7 @@ server <- function(input, output, session) {
     if (length(m_out) == 0)
       return(shinyalert("Error", "All models failed. Check covariates.", type = "error"))
 
-    msg("Computing model weights and averaging...")
+    status("Weighting ", length(m_out), " fitted models and selecting the best one…")
     m_dt <- data.table::as.data.table(do.call(rbind, m_out))
     m_dt[, weight := LL / sum(unique(LL))]
     m_dt[, MoA_Cc  := sum(Cc * weight), by = time]
@@ -1119,6 +1129,7 @@ server <- function(input, output, session) {
     )
 
     # ── SIR for best model ────────────────────────────────────────────────────
+    status("Computing the 90% prediction interval for the best model (", best_model, ")…")
     msg("SIR START: ", best_model,
         " (n_sample = 1000, n_resample = 100, pred horizon = ",
         round(last_dose_r + last_interval_h), " h)")
@@ -1147,7 +1158,7 @@ server <- function(input, output, session) {
     msg("Quantiles: ", if (is.null(quantiles_map)) "unavailable (SIR failed)" else "computed")
 
     # ── Build plot data ───────────────────────────────────────────────────────
-    msg("Building plots...")
+    status("Building concentration and model-averaging plots…")
     result <- m_dt %>% filter(model_name == best_model)
 
     data_plot <- result %>%
@@ -1299,7 +1310,7 @@ server <- function(input, output, session) {
     # The target itself is `target_pct` % of the interval spent above
     # `threshold` = mic_mult * target_mic / free_frac (total-concentration
     # equivalent of the free-drug target), all set on the Targets tab.
-    msg("Computing dose recommendations...")
+    status("Preparing dose recommendations…")
 
     # Most-recent covariate values for forward simulation.
     # tail(1) takes the LAST row of the fitted grid, i.e. the patient's current
@@ -1324,7 +1335,14 @@ server <- function(input, output, session) {
       lapply(names(model_list), function(nm) {
         eta <- eta_list[[nm]]
         if (is.null(eta)) return(NULL)
-        c(model_list[[nm]]$theta, eta, cov_vals)
+        # IOV models: pass every KAPPA_* explicitly as 0 (typical future
+        # occasion). Without this the forward simulation would rely on how
+        # rxSolve() treats a parameter that is used but never supplied.
+        kappa0 <- if (!is.null(model_list[[nm]]$pi_matrix)) {
+          k <- rownames(model_list[[nm]]$pi_matrix)
+          setNames(rep(0, length(k)), k)
+        }
+        c(model_list[[nm]]$theta, eta, kappa0, cov_vals)
       }),
       names(model_list)
     )
@@ -1418,10 +1436,18 @@ server <- function(input, output, session) {
     )
 
     rec_rows <- list()
+    # Number of regimens actually searched (impossible ones are skipped below),
+    # for the "k of K" counter under the spinner.
+    n_rec <- sum(vapply(strategies, function(s)
+      sum(is.na(s$dur) | s$dur < s$intervals), numeric(1)))
+    k_rec <- 0
     for (strat in strategies) {
       for (tau in strat$intervals) {
         dur_h_rec <- if (is.na(strat$dur)) tau else strat$dur
         if (!is.na(strat$dur) && strat$dur >= tau) next   # e.g. 4 h infusion q6h is fine, but skip impossible
+        k_rec <- k_rec + 1
+        status("Dose recommendation ", k_rec, " of ", n_rec, ": ",
+               strat$label, " q", tau, "h (", length(model_list), " models)…")
 
         # Best model
         best_rec <- dose_search(best_model, tau, dur_h_rec)
@@ -1483,7 +1509,7 @@ server <- function(input, output, session) {
     msg("Dose recommendations complete.")
 
     # ── Render outputs ────────────────────────────────────────────────────────
-    msg("Rendering outputs...")
+    status("Rendering results…")
     output$concentrationPlot  <- renderPlotly(combined_plot)
     output$concentrationPlot2 <- renderPlotly(plot_best)
     output$tmic_plot          <- renderPlotly(plot_tmic)
