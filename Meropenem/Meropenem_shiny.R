@@ -553,7 +553,12 @@ server <- function(input, output, session) {
 
   # Expand regimens to individual dose rows
   expanded_doses <- reactive({
-    if (nrow(rv$regimens) == 0) return(tibble())
+    # Typed empty table (not a bare tibble()), so the expanded-dose table and
+    # anything that reads TIME/AMT/DUR still find their columns before the
+    # first regimen is added.
+    if (nrow(rv$regimens) == 0)
+      return(tibble(TIME = as.POSIXct(character()), AMT = numeric(),
+                    DUR = numeric(), ADDL = integer(), II = numeric()))
     purrr::map_dfr(seq_len(nrow(rv$regimens)), function(i) {
       r <- rv$regimens[i, ]
       times <- r$START_TIME + as.difftime(
