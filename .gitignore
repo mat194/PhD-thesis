@@ -6,3 +6,6 @@
 Vancomycin/Data
 .positai
 Dalbavancin/Dalbavancin.RData
+
+# Datasets
+*.xlsx
