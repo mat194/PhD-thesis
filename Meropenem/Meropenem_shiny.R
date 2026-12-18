@@ -17,7 +17,7 @@ library(waiter)
 library(shinyalert)
 library(shinybusy)
 
-options(scipen = 999)
+options(scipen = 999, shiny.port = 3838, shiny.host="0.0.0.0")
 rxode2::setRxThreads(2L)
 
 `%||%` <- function(a, b) if (!is.null(a)) a else b
@@ -252,7 +252,7 @@ ui <- dashboardPage(
     menuItem("Dose Regimen",       tabName = "dose_regimen",       icon = icon("pills")),
     menuItem("Model Targets",      tabName = "model_targets",      icon = icon("bullseye")),
     menuItem("Model Specification",tabName = "model_specification",icon = icon("cogs")),
-    menuItem("Report / Load / Save",tabName = "report",            icon = icon("file-pdf")),
+    menuItem("Save / Load state",  tabName = "state",              icon = icon("save")),
     hr()
   )),
 
@@ -274,7 +274,7 @@ ui <- dashboardPage(
             ),
 
             h4("Patient type"),
-            fluidRow(column(6,
+            fluidRow(column(8,
               selectInput("patient_type", NULL,
                           choices  = names(model_by_type),
                           selected = "General ICU",
@@ -381,7 +381,6 @@ ui <- dashboardPage(
           fluidRow(
             column(4,
               numericInput("target_mic",     "MIC (mg/L)",              value = 4),
-              numericInput("mic_multiplier", "MIC multiplier (× MIC)",  value = 8),
               numericInput("target_pct",     "Target %fT>xMIC",         value = 100),
               numericInput("protein_binding","Protein binding (%)",      value = 2),
               actionButton("reset_target", "Reset",
@@ -390,7 +389,8 @@ ui <- dashboardPage(
             column(8,
               tags$h4("Explanation of targets"),
               tags$p("The target is the percentage of the dosing interval during which the free ",
-                     "meropenem concentration exceeds x × MIC."),
+                     "meropenem concentration exceeds x × MIC. Dose recommendations are ",
+                     "simulated for two thresholds, 4 × MIC and 8 × MIC, with the same target %."),
               tags$p("For static kill, a typical target is 40% fT>MIC; for bactericidal effect ",
                      "100% fT>MIC (or fT>4×MIC) is often recommended in critically ill patients."),
               tags$p("Meropenem protein binding is approximately 2%, so the free fraction is ~0.98. ",
@@ -416,11 +416,12 @@ ui <- dashboardPage(
         )
       ),
 
-      # ── Report ────────────────────────────────────────────────────────────────
-      tabItem(tabName = "report",
-        box(title = "Report management", width = 12, solidHeader = TRUE,
+      # ── Save / Load state ─────────────────────────────────────────────────────
+      tabItem(tabName = "state",
+        box(title = "Save / load patient state", width = 12, solidHeader = TRUE,
             status = "primary",
-          textInput("report_name", "Report name", value = "Meropenem Report"),
+          p("Save the patient's data (covariates, TDM, regimens and targets) ",
+            "to a .zip file, or load a previously saved one."),
           fluidRow(
             column(4, downloadButton("save_state", "Save state",
                                     icon = icon("save"), class = "btn-primary",
@@ -444,10 +445,6 @@ ui <- dashboardPage(
         plotlyOutput("concentrationPlot",  height = "400px"),
         br(),
         plotlyOutput("concentrationPlot2", height = "400px"),
-        br(),
-        plotlyOutput("tmic_plot",          height = "300px"),
-        br(),
-        uiOutput("box_tmic_summary"),
         br(),
         uiOutput("box_dose_rec"),
         br(),
@@ -740,14 +737,11 @@ server <- function(input, output, session) {
       sections$dialysis <- tagList(
         h5("RRT modality"),
         fluidRow(
-          column(6, radioButtons("dial_mode", NULL,
+          column(8, radioButtons("dial_mode", NULL,
                      choices = c("Semi-continuous / SLED"          = "semi",
                                  "Continuous (CVVH/CVVHD/CVVHDF)"  = "cont",
                                  "None"                            = "none"),
-                     selected = "semi")),
-          column(6, helpText("Drives DIA_C / DIA_SC in OJeanson_2021.",
-                             "Typical CL: semi-continuous 11.0 L/h,",
-                             "continuous 5.8 L/h, none 1.3 L/h."))
+                     selected = "semi"))
         )
       )
     }
@@ -766,9 +760,7 @@ server <- function(input, output, session) {
           column(2, numericInput("dial_dur",      "Length (h)",    8, min = 0)),
           column(2, numericInput("dial_interval", "Every (h)",    24, min = 1)),
           column(2, numericInput("dial_n",        "No. sessions",  3, min = 0))
-        ),
-        helpText("t_Dial = hours elapsed since the start of the session in progress,",
-                 "0 between sessions.")
+        )
       )
     }
 
@@ -807,7 +799,6 @@ server <- function(input, output, session) {
   # ── Reset targets ────────────────────────────────────────────────────────────
   observeEvent(input$reset_target, {
     updateNumericInput(session, "target_mic",     value = 2)
-    updateNumericInput(session, "mic_multiplier", value = 1)
     updateNumericInput(session, "target_pct",     value = 40)
     updateNumericInput(session, "protein_binding",value = 2)
   })
@@ -1043,7 +1034,6 @@ server <- function(input, output, session) {
     msg("Isolating scalar inputs...")
     free_frac    <- 1 - (isolate(input$protein_binding) / 100)
     target_mic   <- isolate(input$target_mic)
-    mic_mult     <- isolate(input$mic_multiplier)
     target_pct   <- isolate(input$target_pct)
     tau          <- isolate(median_interval())
     first_time      <- pd$first_dose_time
@@ -1306,95 +1296,12 @@ server <- function(input, output, session) {
              legend = list(orientation = "h", x = 0.5, y = -0.2,
                            xanchor = "center", yanchor = "bottom"))
 
-    # ── %T>MIC calculation ────────────────────────────────────────────────────
+    # ── Targets: 4x and 8x MIC ────────────────────────────────────────────────
     # Cc is TOTAL concentration; the target is on FREE drug (fu * Cc > k * MIC),
     # so the equivalent total-concentration threshold is k * MIC / fu.
-    threshold <- mic_mult * target_mic / free_frac
-
-    # %fT is computed on an even 0.1 h grid interpolated from the
-    # model-averaged profile (prova). Averaging prova's own rows instead would
-    # be biased: its grid is hourly PLUS extra rows at TDM and dose times, so an
-    # interval holding a TDM sample gets extra weight near that sample.
-    # Grid points sit at the middle of each 0.1 h step so every step counts
-    # for the same length of time.
-    #
-    # Interpolation is log-linear between two positive points (exact for an
-    # exponential decline; linear interpolation over-states the time above the
-    # threshold on the convex decay curve), and linear where a point is 0
-    # (before the first dose).
-    grid_step  <- 0.1
-    prova_s    <- prova %>% group_by(time) %>% summarise(Cc = mean(Cc), .groups = "drop") %>%
-      arrange(time)
-    dose_t     <- sort(unique(dose_times_r))
-    to_posix   <- function(h) first_time + as.difftime(h, units = "hours")
-
-    interp_cc <- function(x, y, xout) {
-      lin <- approx(x, y, xout = xout)$y
-      pos <- y > 0
-      if (sum(pos) < 2) return(lin)
-      lg  <- exp(approx(x[pos], log(y[pos]), xout = xout)$y)
-      i   <- findInterval(xout, x)                       # left neighbour
-      ok  <- i >= 1 & i < length(x) &
-             y[pmax(i, 1)] > 0 & y[pmin(i + 1, length(x))] > 0
-      ifelse(ok & !is.na(lg), lg, lin)
-    }
-
-    tmic_data <- purrr::map_dfr(seq_along(dose_t), function(i) {
-      t_start <- dose_t[i]
-      # The last interval uses the LAST regimen's interval, not the median of
-      # all regimens, so a change of interval is reflected in the latest bar.
-      t_end   <- if (i < length(dose_t)) dose_t[i + 1]
-                 else t_start + last_interval_h
-      tt <- seq(t_start + grid_step / 2, t_end, by = grid_step)
-      tt <- tt[tt <= max(prova_s$time)]
-      if (length(tt) < 2) return(NULL)
-      cc <- interp_cc(prova_s$time, prova_s$Cc, tt)
-      tibble(
-        dose_num = i,
-        Time     = to_posix(t_start),
-        Time_end = to_posix(t_end),
-        Time_mid = to_posix((t_start + t_end) / 2),
-        width_ms = (t_end - t_start) * 3600 * 1000,   # plotly date-axis bar width
-        pct_tmic = mean(cc > threshold) * 100
-      )
-    })
-
-    tmic_title <- paste0("fT>", mic_mult, "×MIC (", round(threshold, 2),
-                         " mg/L total) per dosing interval, model-averaged profile")
-
-    plot_tmic <- if (nrow(tmic_data) == 0) {
-      plotly_empty(type = "scatter", mode = "markers") %>%
-        layout(title = list(text = paste0(tmic_title,
-                                          "<br><sub>No dosing interval long enough to evaluate</sub>")))
-    } else {
-      # Each bar spans its dosing interval (centred on the midpoint, width =
-      # interval length); the target is a dashed line across the whole plot.
-      # (width goes to add_bars: in plot_ly() it would set the widget width)
-      plot_ly(data = tmic_data) %>%
-        add_bars(x = ~Time_mid, y = ~pct_tmic, width = ~width_ms,
-              marker = list(color = ~ifelse(pct_tmic >= target_pct, "steelblue", "tomato"),
-                            line  = list(color = "white", width = 1)),
-              hoverinfo = "text",
-              text = ~paste0("Interval: ", format(Time, "%b %d %H:%M"), " – ",
-                             format(Time_end, "%b %d %H:%M"),
-                             "<br>%fT>xMIC: ", round(pct_tmic, 1), "%"),
-              textposition = "none") %>%
-        layout(
-          title  = list(text = tmic_title),
-          yaxis  = list(title = "%fT>xMIC", range = c(0, 105)),
-          xaxis  = list(title = "", type = "date", tickformat = "%b %d\n%H:%M"),
-          shapes = list(list(type = "line", xref = "paper", x0 = 0, x1 = 1,
-                             y0 = target_pct, y1 = target_pct,
-                             line = list(color = "black", dash = "dash"))),
-          annotations = list(list(xref = "paper", x = 1, y = target_pct,
-                                  text = paste0("Target ", target_pct, "%"),
-                                  showarrow = FALSE, xanchor = "right",
-                                  yanchor = "bottom", font = list(size = 11))),
-          showlegend = FALSE
-        )
-    }
-
-    last_tmic <- if (nrow(tmic_data) > 0) tail(tmic_data, 1) else NULL
+    # Dose recommendations are simulated for both k = 4 and k = 8.
+    mic_mults  <- c(4, 8)
+    thresholds <- setNames(mic_mults * target_mic / free_frac, mic_mults)
 
     # ── Dose recommendation ───────────────────────────────────────────────────
     #
@@ -1405,9 +1312,10 @@ server <- function(input, output, session) {
     #   dose_search()     smallest dose whose %fT>threshold meets the target
     #   strategies loop   repeat the search over infusion duration x interval
     #
-    # The target itself is `target_pct` % of the interval spent above
-    # `threshold` = mic_mult * target_mic / free_frac (total-concentration
-    # equivalent of the free-drug target), all set on the Targets tab.
+    # The target itself is `target_pct` % of the interval spent above each of
+    # `thresholds` = k * target_mic / free_frac for k = 4 and 8 (total-
+    # concentration equivalent of the free-drug target); MIC, target % and
+    # protein binding are set on the Targets tab.
     status("Preparing dose recommendations…")
 
     # Most-recent covariate values for forward simulation.
@@ -1445,7 +1353,8 @@ server <- function(input, output, session) {
       names(model_list)
     )
 
-    # Simulate %fT>threshold for ONE candidate regimen.
+    # Simulate %fT>threshold for ONE candidate regimen, for every threshold in
+    # `thresholds` (4x and 8x MIC) from the same simulation.
     #
     # inits = compartment amounts carried over from the MAP fit at last_dose_r, so
     # the simulation starts from the drug already in the patient rather than from
@@ -1467,8 +1376,12 @@ server <- function(input, output, session) {
     # dose_search() one 250 mg step higher than necessary when the true value sits
     # just below the target. Lower `by =` to tighten this, at a proportional cost
     # in solver time (dose_search calls this once per candidate dose).
+    #
+    # Returns a numeric vector named like `thresholds` ("4", "8"); all NA if the
+    # simulation failed.
     sim_tmic_ss <- function(ppk_model, params_all, dose_mg, interval_h, dur_h,
                              inits = NULL) {
+      fail <- setNames(rep(NA_real_, length(thresholds)), names(thresholds))
       n <- as.integer(ceiling(48 / interval_h))  # 2 days regardless of interval
       et <- rxode2::et(amt = dose_mg, ii = interval_h, addl = n - 1L, dur = dur_h) %>%
         rxode2::add.sampling(seq(0, n * interval_h, by = 1))
@@ -1479,47 +1392,83 @@ server <- function(input, output, session) {
         )),
         error = function(e) NULL
       )
-      if (is.null(sim) || !"Cc" %in% names(sim)) return(NA_real_)
+      if (is.null(sim) || !"Cc" %in% names(sim)) return(fail)
       t0   <- (n - 1L) * interval_h
       last <- sim[sim$time >= t0 & sim$time < t0 + interval_h, , drop = FALSE]
-      if (nrow(last) == 0L) return(NA_real_)
-      mean(last$Cc > threshold, na.rm = TRUE) * 100
+      if (nrow(last) == 0L) return(fail)
+      vapply(thresholds, function(thr) mean(last$Cc > thr, na.rm = TRUE) * 100,
+             numeric(1))
     }
 
-    # Smallest dose meeting the target, scanned in 250 mg steps.
+    # Smallest dose (on a 250 mg grid) meeting the target, for each threshold.
     #
-    # Linear ascending scan that returns on the FIRST dose reaching target_pct.
-    # This is only valid because %fT>threshold is monotone increasing in dose,
-    # which holds for these linear (first-order) models - it would NOT hold for a
-    # saturable model. The scan is cheap (<= 8 candidates: max_single is capped so
-    # that dose x doses-per-day stays under daily_limit), so a bisection would buy
-    # little.
+    # No clinical daily-dose limit: the search runs up to whatever dose the
+    # target needs. To keep that fast over a wide range it doubles the dose
+    # (250, 500, 1000, ...) until every threshold is reached, then bisects on
+    # the 250 mg grid between the last failing and first passing dose. Each
+    # dose is simulated once (cached) and shared by both thresholds. This is
+    # only valid because %fT>threshold is monotone increasing in dose, which
+    # holds for these linear (first-order) models - it would NOT hold for a
+    # saturable model. search_ceiling_daily is only a numerical safety stop
+    # (so a pathological fit cannot loop forever), not a clinical limit.
     #
-    # Returns list(dose, max_pct):
-    #   target reached -> dose = first qualifying dose, max_pct = its %fT
+    # Returns a list named like `thresholds`, each element list(dose, max_pct):
+    #   target reached -> dose = smallest qualifying dose, max_pct = its %fT
     #   never reached  -> dose = NA, max_pct = best % seen, so the caller can show
     #                     how far off the ceiling regimen was rather than a bare NA.
     #   no simulation succeeded (or MAP fit failed) -> dose = NA, max_pct = NA,
     #                     so the caller can tell "unreachable" from "failed".
-    daily_limit <- 6000
+    search_ceiling_daily <- 100000   # mg/day, safety stop only
     dose_step   <- 250
     max_single_dose <- function(interval_h)
-      max(dose_step, floor(daily_limit / (24 / interval_h) / dose_step) * dose_step)
+      max(dose_step, floor(search_ceiling_daily / (24 / interval_h) / dose_step) * dose_step)
 
     dose_search <- function(nm, interval_h, dur_h) {
+      out <- setNames(rep(list(list(dose = NA_real_, max_pct = NA_real_)),
+                          length(thresholds)), names(thresholds))
       p <- params_per_model[[nm]]
-      if (is.null(p)) return(list(dose = NA_real_, max_pct = NA_real_))
-      ppk        <- model_list[[nm]]$ppk_model
-      inits      <- inits_list[[nm]]   # NULL is fine — rxSolve uses model defaults
-      doses      <- seq(dose_step, max_single_dose(interval_h), by = dose_step)
-      best_pct   <- NA_real_
-      for (d in doses) {
-        pct <- sim_tmic_ss(ppk, p, d, interval_h, dur_h, inits = inits)
-        if (!is.na(pct)) best_pct <- max(best_pct, pct, na.rm = TRUE)
-        if (!is.na(pct) && pct >= target_pct)
-          return(list(dose = d, max_pct = round(pct, 1)))
+      if (is.null(p)) return(out)
+      ppk   <- model_list[[nm]]$ppk_model
+      inits <- inits_list[[nm]]   # NULL is fine — rxSolve uses model defaults
+      cache <- list()
+      sim_at <- function(d) {
+        key <- as.character(d)
+        if (is.null(cache[[key]]))
+          cache[[key]] <<- sim_tmic_ss(ppk, p, d, interval_h, dur_h, inits = inits)
+        cache[[key]]
       }
-      list(dose = NA_real_, max_pct = round(best_pct, 1))
+      ks    <- names(thresholds)
+      lo    <- setNames(rep(0, length(ks)), ks)         # largest dose known to fail
+      hi    <- setNames(rep(NA_real_, length(ks)), ks)  # smallest dose known to pass
+      ceil  <- max_single_dose(interval_h)
+
+      # Phase 1: doubling until every threshold passes (or the safety ceiling).
+      d <- dose_step
+      repeat {
+        pct <- sim_at(d)
+        for (k in ks) {
+          if (!is.na(hi[[k]]) || is.na(pct[[k]])) next
+          out[[k]]$max_pct <- max(out[[k]]$max_pct, pct[[k]], na.rm = TRUE)
+          if (pct[[k]] >= target_pct) hi[[k]] <- d else lo[[k]] <- d
+        }
+        if (all(!is.na(hi)) || d >= ceil) break
+        d <- min(d * 2, ceil)
+      }
+
+      # Phase 2: bisection on the 250 mg grid between lo (fails) and hi (passes).
+      for (k in ks) {
+        if (is.na(hi[[k]])) next
+        while (hi[[k]] - lo[[k]] > dose_step) {
+          mid <- floor((lo[[k]] + hi[[k]]) / 2 / dose_step) * dose_step
+          if (mid <= lo[[k]]) mid <- lo[[k]] + dose_step
+          v <- sim_at(mid)[[k]]
+          if (is.na(v)) break                      # failed sim: keep the known pass
+          if (v >= target_pct) hi[[k]] <- mid else lo[[k]] <- mid
+        }
+        out[[k]]$dose    <- hi[[k]]
+        out[[k]]$max_pct <- sim_at(hi[[k]])[[k]]
+      }
+      lapply(out, function(r) { r$max_pct <- round(r$max_pct, 1); r })
     }
 
     # Model weights for the averaged recommendation, aligned by name to
@@ -1538,6 +1487,22 @@ server <- function(input, output, session) {
       list(label = "Continuous",           dur = NA,  intervals = 24)
     )
 
+    fmt_rec <- function(rec, tau) {
+      if (!is.na(rec$dose)) {
+        daily <- rec$dose * (24 / tau)
+        pre   <- if (isTRUE(rec$lower_bound)) "≥ " else ""
+        if (tau == 24)
+          sprintf("%s%g mg/day (%.1f%%)", pre, daily, rec$max_pct)
+        else
+          sprintf("%s%g mg (%.1f%%)", pre, rec$dose, rec$max_pct)
+      } else {
+        if (!is.na(rec$max_pct) && rec$max_pct > 0)
+          sprintf("Not achievable (max %.1f%%)", rec$max_pct)
+        else
+          "Not achievable"
+      }
+    }
+
     rec_rows <- list()
     # Number of regimens actually searched (impossible ones are skipped below),
     # for the "k of K" counter under the spinner.
@@ -1550,81 +1515,73 @@ server <- function(input, output, session) {
         if (!is.na(strat$dur) && strat$dur >= tau) next   # e.g. 4 h infusion q6h is fine, but skip impossible
         k_rec <- k_rec + 1
         status("Dose recommendation ", k_rec, " of ", n_rec, ": ",
-               strat$label, " q", tau, "h (", length(model_list), " models)…")
+               strat$label, " q", tau, "h, 4× and 8× MIC (",
+               length(model_list), " models)…")
 
-        # One dose search per model; the best model's result is reused for the
-        # "Best model" column instead of being searched a second time.
-        per_m    <- lapply(setNames(names(model_list), names(model_list)),
-                           function(nm) dose_search(nm, tau, dur_h_rec))
-        best_rec <- per_m[[best_model]]
+        # One dose search per model (both thresholds at once); the best model's
+        # result is reused for the "Best model" columns.
+        per_m <- lapply(setNames(names(model_list), names(model_list)),
+                        function(nm) dose_search(nm, tau, dur_h_rec))
 
-        # Model-averaged recommendation: weight each model's OWN minimum dose by
-        # its performance weight, then round to the nearest 250 mg.
-        #
-        # A model that cannot reach the target within the daily limit is counted
-        # AT THE CAP (max single dose for this interval), not dropped. Dropping it
-        # would remove exactly the models that need the most drug and pull the
-        # average down. Because its true dose is above the cap, the average is
-        # then a lower bound and is shown as ">= dose". Only models whose fit or
-        # every simulation failed (max_pct NA) are left out. If every usable
-        # model is at the cap, the regimen is reported as not achievable.
-        #
-        # NOTE the asymmetry - the averaged DOSE comes from all models, but the
-        # %fT reported next to it (moa_pct) is re-simulated with the BEST model's
-        # parameters only. So that percentage answers "what would the best model
-        # predict for this dose", not "what does the ensemble predict". Averaging
-        # the per-model percentages instead would be the consistent alternative.
-        per_m_doses <- vapply(per_m, function(r) r$dose,    numeric(1))
-        per_m_pct   <- vapply(per_m, function(r) r$max_pct, numeric(1))
-        usable_m    <- !is.na(w_named) & (!is.na(per_m_doses) | !is.na(per_m_pct))
-        capped_m    <- usable_m & is.na(per_m_doses)
-        if (any(usable_m) && !all(capped_m[usable_m])) {
-          d_used    <- ifelse(capped_m, max_single_dose(tau), per_m_doses)[usable_m]
-          w_v       <- w_named[usable_m] / sum(w_named[usable_m])
-          moa_dose  <- round(sum(d_used * w_v) / dose_step) * dose_step
-          moa_pct   <- sim_tmic_ss(model_list[[best_model]]$ppk_model,
-                                    params_per_model[[best_model]],
-                                    moa_dose, tau, dur_h_rec,
-                                    inits = inits_list[[best_model]])
-          moa_rec   <- list(dose = moa_dose, max_pct = round(moa_pct, 1),
-                            lower_bound = any(capped_m))
-        } else {
-          moa_rec <- list(dose = NA_real_, max_pct = NA_real_)
-        }
-        if (any(capped_m))
-          msg("Dose rec [", strat$label, " q", tau, "h] counted at cap (",
-              max_single_dose(tau), " mg): ",
-              paste(names(model_list)[capped_m], collapse = ", "))
+        row <- tibble(Infusion = strat$label, Interval = paste0("q", tau, "h"))
+        for (k in names(thresholds)) {
+          best_rec <- per_m[[best_model]][[k]]
 
-        fmt_rec <- function(rec, tau) {
-          if (!is.na(rec$dose)) {
-            daily <- rec$dose * (24 / tau)
-            pre   <- if (isTRUE(rec$lower_bound)) "≥ " else ""
-            if (tau == 24)
-              sprintf("%s%g mg/day (%.1f%%)", pre, daily, rec$max_pct)
-            else
-              sprintf("%s%g mg (%.1f%%)", pre, rec$dose, rec$max_pct)
+          # Model-averaged recommendation: weight each model's OWN minimum dose
+          # by its performance weight, then round to the nearest 250 mg.
+          #
+          # A model that cannot reach the target below the safety ceiling is
+          # counted AT THE CEILING (max single dose for this interval), not dropped.
+          # Dropping it would remove exactly the models that need the most drug
+          # and pull the average down. Because its true dose is above the cap,
+          # the average is then a lower bound and is shown as ">= dose". Only
+          # models whose fit or every simulation failed (max_pct NA) are left
+          # out. If every usable model is at the cap, the regimen is reported
+          # as not achievable.
+          #
+          # The %fT reported next to the averaged dose (moa_pct) is the
+          # weighted average of every usable model's %fT at THAT dose, with the
+          # same weights as the dose. Using the best model alone was misleading,
+          # above all for continuous infusion: the profile is nearly flat, so a
+          # dose just under the best model's own minimum read as 0%.
+          per_m_doses <- vapply(per_m, function(r) r[[k]]$dose,    numeric(1))
+          per_m_pct   <- vapply(per_m, function(r) r[[k]]$max_pct, numeric(1))
+          usable_m    <- !is.na(w_named) & (!is.na(per_m_doses) | !is.na(per_m_pct))
+          capped_m    <- usable_m & is.na(per_m_doses)
+          if (any(usable_m) && !all(capped_m[usable_m])) {
+            d_used   <- ifelse(capped_m, max_single_dose(tau), per_m_doses)[usable_m]
+            w_v      <- w_named[usable_m] / sum(w_named[usable_m])
+            moa_dose <- round(sum(d_used * w_v) / dose_step) * dose_step
+            pct_at_moa <- vapply(names(w_v), function(nm)
+              sim_tmic_ss(model_list[[nm]]$ppk_model, params_per_model[[nm]],
+                          moa_dose, tau, dur_h_rec,
+                          inits = inits_list[[nm]])[[k]], numeric(1))
+            ok_p     <- !is.na(pct_at_moa)      # a failed simulation is left out
+            moa_pct  <- if (any(ok_p))
+                          sum(pct_at_moa[ok_p] * w_v[ok_p]) / sum(w_v[ok_p])
+                        else NA_real_
+            moa_rec  <- list(dose = moa_dose, max_pct = round(moa_pct, 1),
+                             lower_bound = any(capped_m))
           } else {
-            if (!is.na(rec$max_pct) && rec$max_pct > 0)
-              sprintf("Not achievable (max %.1f%%)", rec$max_pct)
-            else
-              "Not achievable"
+            moa_rec <- list(dose = NA_real_, max_pct = NA_real_)
           }
+          if (any(capped_m))
+            msg("Dose rec [", strat$label, " q", tau, "h, ", k, "×MIC] counted at cap (",
+                max_single_dose(tau), " mg): ",
+                paste(names(model_list)[capped_m], collapse = ", "))
+
+          lbl <- paste0(k, "×MIC")
+          row[[paste("Best model",    lbl)]] <- fmt_rec(best_rec, tau)
+          row[[paste("Model average", lbl)]] <- fmt_rec(moa_rec,  tau)
+          row[[paste0("best_ok_", k)]]       <- as.integer(!is.na(best_rec$dose))
+          row[[paste0("moa_ok_",  k)]]       <- as.integer(!is.na(moa_rec$dose))
+
+          msg("Dose rec [", strat$label, " q", tau, "h, ", lbl, "] best=",
+              if (is.na(best_rec$dose)) "NA" else paste0(best_rec$dose, " mg"),
+              " | moa=",
+              if (is.na(moa_rec$dose))  "NA" else paste0(moa_rec$dose,  " mg"))
         }
-
-        rec_rows[[length(rec_rows) + 1]] <- tibble(
-          Infusion        = strat$label,
-          Interval        = paste0("q", tau, "h"),
-          `Best model`    = fmt_rec(best_rec, tau),
-          `Model average` = fmt_rec(moa_rec,  tau),
-          best_ok         = as.integer(!is.na(best_rec$dose)),
-          moa_ok          = as.integer(!is.na(moa_rec$dose))
-        )
-
-        msg("Dose rec [", strat$label, " q", tau, "h] best=",
-            if (is.na(best_rec$dose)) "NA" else paste0(best_rec$dose, " mg"),
-            " | moa=",
-            if (is.na(moa_rec$dose))  "NA" else paste0(moa_rec$dose,  " mg"))
+        rec_rows[[length(rec_rows) + 1]] <- row
       }
     }
     rec_df <- bind_rows(rec_rows)
@@ -1634,34 +1591,11 @@ server <- function(input, output, session) {
     status("Rendering results…")
     output$concentrationPlot  <- renderPlotly(combined_plot)
     output$concentrationPlot2 <- renderPlotly(plot_best)
-    output$tmic_plot          <- renderPlotly(plot_tmic)
 
     output$message <- renderUI(HTML(paste0(
       "MAP estimation completed using <strong>posologyr</strong>. ",
-      "Best model: <strong>", best_model, "</strong> (highest likelihood weight). ",
-      "The %fT>xMIC bar chart shows per-interval target attainment ",
-      "(blue = target met, red = target missed)."
+      "Best model: <strong>", best_model, "</strong> (highest likelihood weight)."
     )))
-
-    output$box_tmic_summary <- renderUI({
-      if (is.null(last_tmic)) return(NULL)
-      colour <- if (last_tmic$pct_tmic >= target_pct) "#2e7d32" else "#c62828"
-      fluidRow(
-        column(width = 6, offset = 3,
-          box(
-            title  = tagList(icon("clock"),
-                             HTML("<strong style='font-size:18px;'>Last interval %fT>xMIC</strong>")),
-            status = "primary", solidHeader = TRUE, width = 12,
-            div(style = paste0("text-align:center; padding:20px; color:", colour, ";"),
-              h3(paste0(round(last_tmic$pct_tmic, 1), "%")),
-              p(paste0("Target: ", target_pct, "% | Threshold: ",
-                       round(threshold, 2), " mg/L total (",
-                       round(mic_mult * target_mic, 2), " mg/L free)"))
-            )
-          )
-        )
-      )
-    })
 
     output$etaPlot <- renderPlot(build_eta_plot(eta_list[[best_model]],
                                                 model_list[[best_model]]))
@@ -1681,35 +1615,48 @@ server <- function(input, output, session) {
                         HTML("<strong style='font-size:16px;'> Minimum dose to achieve target</strong>")),
         status = "primary", solidHeader = TRUE, width = 12,
         p(paste0("Minimum dose per administration achieving ", target_pct,
-                 "% fT>", mic_mult, "×MIC (",
-                 round(threshold, 2), " mg/L total) at steady state. ",
-                 "Daily dose limit: 6 g/day. ")),
+                 "% fT above 4×MIC (", round(thresholds[["4"]], 2), " mg/L total) and ",
+                 "8×MIC (", round(thresholds[["8"]], 2), " mg/L total) at steady state, ",
+                 "MIC = ", target_mic, " mg/L. No daily dose limit is applied: ",
+                 "check recommended doses against clinical maximums.")),
         p(style = "font-size:12px; color:#555;",
           "Model average: weighted mean of each model's own minimum dose. ",
-          "Models that cannot reach the target within the limit are counted at ",
-          "the maximum dose, so the average is then a lower bound (shown as ≥). ",
-          "The % in brackets is the best model's prediction for that dose."),
+          "Models that cannot reach the target even at the search ceiling ",
+          "(100 g/day) are counted at it, so the average is then a lower bound (shown as ≥). ",
+          "The % in brackets is the predicted %fT at that dose: the best model's ",
+          "for the Best model columns, the weighted average over models for the ",
+          "Model average columns."),
         DTOutput("dose_rec_table")
       )
     })
 
     output$dose_rec_table <- renderDT({
-      disp <- rec_df %>% select(Infusion, Interval, `Best model`, `Model average`,
-                                 best_ok, moa_ok)
-      datatable(
+      # Visible: Infusion, Interval, then Best / Model average for 4x and 8x MIC.
+      # The *_ok_* flag columns only drive the green/red cell colouring.
+      shown <- c("Infusion", "Interval",
+                 unlist(lapply(names(thresholds), function(k)
+                   paste(c("Best model", "Model average"), paste0(k, "×MIC")))))
+      flags <- grep("_ok_", names(rec_df), value = TRUE)
+      disp  <- rec_df[, c(shown, flags)]
+      dt <- datatable(
         disp,
         options = list(
           dom = "t", pageLength = 20,
           columnDefs = list(
-            list(visible = FALSE, targets = c(4, 5))   # hide best_ok, moa_ok
+            list(visible = FALSE, targets = seq_along(flags) + length(shown) - 1L)
           )
         ),
         rownames = FALSE
-      ) %>%
-        formatStyle("Best model",    "best_ok",
-                    backgroundColor = styleEqual(c(1, 0), c("#d4edda", "#f8d7da"))) %>%
-        formatStyle("Model average", "moa_ok",
-                    backgroundColor = styleEqual(c(1, 0), c("#d4edda", "#f8d7da")))
+      )
+      for (k in names(thresholds)) {
+        lbl <- paste0(k, "×MIC")
+        dt <- dt %>%
+          formatStyle(paste("Best model", lbl),    paste0("best_ok_", k),
+                      backgroundColor = styleEqual(c(1, 0), c("#d4edda", "#f8d7da"))) %>%
+          formatStyle(paste("Model average", lbl), paste0("moa_ok_", k),
+                      backgroundColor = styleEqual(c(1, 0), c("#d4edda", "#f8d7da")))
+      }
+      dt
     })
 
     msg("=== core_function COMPLETE ===")
@@ -1726,7 +1673,6 @@ server <- function(input, output, session) {
         tdm         = rv$tdm,
         regimens    = rv$regimens,
         target_mic  = input$target_mic,
-        mic_mult    = input$mic_multiplier,
         target_pct  = input$target_pct,
         prot_bind   = input$protein_binding
       )
@@ -1751,7 +1697,6 @@ server <- function(input, output, session) {
       rv$tdm         <- s$tdm
       rv$regimens    <- s$regimens
       updateNumericInput(session, "target_mic",     value = s$target_mic)
-      updateNumericInput(session, "mic_multiplier", value = s$mic_mult)
       updateNumericInput(session, "target_pct",     value = s$target_pct)
       updateNumericInput(session, "protein_binding",value = s$prot_bind)
       showNotification("State loaded.", type = "message")
